@@ -1,16 +1,86 @@
 ﻿import tkinter as tk
 from tkinter import messagebox, ttk
+import html
 import json
 import os
 import datetime
 import re
+import shutil
 
 # Die Daten werden ab sofort direkt in die HTML-Datei geschrieben.
-HTML_FILE = os.path.join(os.path.dirname(__file__), "index.html")
+HTML_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "index.html")
+
+# Vor jeder Änderung wird die bisherige index.html hierhin kopiert.
+BACKUP_DIR = os.path.join(os.path.dirname(HTML_FILE), "backups")
+MAX_BACKUPS = 30
+
+# Der script-Block mit den Rezept-Daten (Gruppe 2 = JSON)
+DATA_PATTERN = re.compile(
+    r'(<script id="recipe-data">\s*window\.APP_RECIPES\s*=\s*)(.*?)(;\s*</script>)',
+    re.DOTALL
+)
+
+def create_backup():
+    """Kopiert die aktuelle index.html nach backups/ und behält nur die neuesten Kopien."""
+    os.makedirs(BACKUP_DIR, exist_ok=True)
+
+    # Backups nicht zusätzlich in Git aufnehmen
+    ignore_file = os.path.join(BACKUP_DIR, ".gitignore")
+    if not os.path.exists(ignore_file):
+        with open(ignore_file, "w", encoding="utf-8") as f:
+            f.write("*\n")
+
+    stamp = datetime.datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
+    shutil.copy2(HTML_FILE, os.path.join(BACKUP_DIR, f"index_{stamp}.html"))
+
+    backups = sorted(
+        n for n in os.listdir(BACKUP_DIR)
+        if re.fullmatch(r"index_\d{4}-\d\d-\d\d_\d\d-\d\d-\d\d\.html", n)
+    )
+    for old in backups[:-MAX_BACKUPS]:
+        try:
+            os.remove(os.path.join(BACKUP_DIR, old))
+        except OSError:
+            pass  # Aufräumen darf das Speichern nicht verhindern
+
+def instructions_to_html(data):
+    """Zubereitung für den Druck, gleiche Regeln wie parseInstructions() in index.html:
+    normale Zeile = nummerierter Schritt, "- ..." = Unterpunkt des vorherigen Schritts."""
+    text = "\n".join(data) if isinstance(data, list) else str(data or "")
+    out = ""
+    in_ol = in_ul = li_open = False
+
+    for line in text.split("\n"):
+        line = line.strip()
+        if not line:
+            continue
+        bullet = re.match(r"[-*]\s+(.+)", line)
+        if bullet:
+            if not in_ul:
+                out += "<ul>"
+                in_ul = True
+            out += f"<li>{html.escape(bullet.group(1))}</li>"
+        else:
+            if in_ul:
+                out += "</ul>"
+                in_ul = False
+            if li_open:
+                out += "</li>"
+            if not in_ol:
+                out += "<ol>"
+                in_ol = True
+            out += f"<li>{html.escape(line)}"
+            li_open = True
+
+    if in_ul: out += "</ul>"
+    if li_open: out += "</li>"
+    if in_ol: out += "</ol>"
+    return out
 
 class EditableTreeview(ttk.Treeview):
     def __init__(self, parent, **kwargs):
         super().__init__(parent, **kwargs)
+        self._save_edit = None
         self.bind("<Double-1>", self.on_double_click)
         self.bind("<Delete>", self.on_delete)
         
@@ -48,6 +118,11 @@ class EditableTreeview(ttk.Treeview):
         col_index = int(column_id[1:]) - 1
         self.edit_cell(row_id, col_index)
 
+    def commit_edit(self):
+        """Übernimmt eine Zelle, die gerade noch bearbeitet wird."""
+        if self._save_edit:
+            self._save_edit()
+
     def edit_cell(self, row_id, col_index):
         if not row_id or col_index is None: return
         self.selection_set(row_id)
@@ -65,7 +140,7 @@ class EditableTreeview(ttk.Treeview):
         entry.focus_set()
         
         def save_edit(e=None):
-            if not entry.winfo_exists(): return
+            if not entry.winfo_exists() or not self.exists(row_id): return
             new_val = entry.get()
             while len(values) <= col_index:
                 values.append("")
@@ -96,6 +171,7 @@ class EditableTreeview(ttk.Treeview):
                 self.after(10, lambda: self.edit_cell(next_row, next_col))
             return "break"
 
+        self._save_edit = save_edit
         entry.bind("<Return>", lambda e: save_edit())
         entry.bind("<FocusOut>", save_edit)
         entry.bind("<Escape>", lambda e: entry.destroy())
@@ -105,7 +181,7 @@ class RecipeManagerApp(tk.Tk):
     def __init__(self):
         super().__init__()
         self.title("🍴 Rezept-Verwaltung am PC")
-        self.geometry("950x850")
+        self.geometry("950x890")
         
         self.tree_ing: EditableTreeview
         self.text_notes: tk.Text
@@ -113,61 +189,73 @@ class RecipeManagerApp(tk.Tk):
         self.data = {"recipes": [], "last_updated": ""}
         self.recipes = []
         self.current_id = None
-        
+        self.load_ok = False  # Speichern ist nur nach erfolgreichem Laden erlaubt
+
+        self.protocol("WM_DELETE_WINDOW", self.exit_and_save)
+
         self.load_data()
         self.setup_ui()
         self.refresh_listbox()
         self.clear_form()
 
     def load_data(self):
-        if not os.path.exists(HTML_FILE):
-            self.data = {"recipes": [], "last_updated": ""}
-            self.recipes = []
-            return
-            
         try:
             with open(HTML_FILE, "r", encoding="utf-8") as f:
                 content = f.read()
-                
+
             # Extrahiere das JSON aus dem script-Block
-            match = re.search(r'<script id="recipe-data">\s*window\.APP_RECIPES\s*=\s*(.*?);\s*</script>', content, re.DOTALL)
-            if match:
-                json_str = match.group(1).strip()
-                if json_str:
-                    self.data = json.loads(json_str)
-                    self.recipes = self.data.get("recipes", [])
+            match = DATA_PATTERN.search(content)
+            if not match:
+                raise ValueError("Der Datenblock 'recipe-data' wurde nicht gefunden.")
+            data = json.loads(match.group(2))
+            self.recipes = data["recipes"]
+            self.data = data
+            self.load_ok = True
         except Exception as e:
-            messagebox.showerror("Fehler", f"Konnte Daten nicht aus index.html laden:\n{e}")
+            messagebox.showerror(
+                "Fehler",
+                f"Konnte Daten nicht aus index.html laden:\n{e!r}\n\n"
+                "Zum Schutz der vorhandenen Rezepte ist das Speichern gesperrt.\n"
+                f"Sicherungskopien liegen, falls vorhanden, in:\n{BACKUP_DIR}"
+            )
 
     def save_data(self, show_msg=True):
-        self.data["recipes"] = self.recipes
-        self.data["last_updated"] = datetime.datetime.now().isoformat()
-        
-        json_str = json.dumps(self.data, ensure_ascii=False)
-        
+        # show_msg steuert nur die Erfolgsmeldung, Fehler werden immer angezeigt.
+        if not self.load_ok:
+            messagebox.showerror("Fehler", "Speichern ist gesperrt, weil die Rezepte beim Start nicht geladen werden konnten.")
+            return False
+
         try:
-            if not os.path.exists(HTML_FILE):
-                if show_msg: messagebox.showerror("Fehler", "index.html nicht gefunden!")
-                return False
-                
             with open(HTML_FILE, "r", encoding="utf-8") as f:
                 content = f.read()
-                
-            # Ersetze den alten JSON-String durch den neuen
-            new_content = re.sub(
-                r'(<script id="recipe-data">\s*window\.APP_RECIPES\s*=\s*)(.*?)(;\s*</script>)',
-                lambda m: m.group(1) + json_str + m.group(3),
-                content,
-                flags=re.DOTALL
-            )
-            
-            with open(HTML_FILE, "w", encoding="utf-8") as f:
-                f.write(new_content)
-                
+
+            match = DATA_PATTERN.search(content)
+            if not match:
+                raise ValueError("Der Datenblock 'recipe-data' wurde nicht gefunden.")
+
+            # Ohne Änderung weder Backup anlegen noch schreiben
+            old_recipes = None
+            try:
+                old_recipes = json.loads(match.group(2)).get("recipes")
+            except (ValueError, AttributeError):
+                pass  # Daten in der Datei sind beschädigt -> neu schreiben
+
+            if old_recipes != self.recipes:
+                create_backup()
+
+                self.data["recipes"] = self.recipes
+                self.data["last_updated"] = datetime.datetime.now().isoformat()
+                json_str = json.dumps(self.data, ensure_ascii=False)
+
+                # Ersetze den alten JSON-String durch den neuen
+                new_content = content[:match.start(2)] + json_str + content[match.end(2):]
+                with open(HTML_FILE, "w", encoding="utf-8") as f:
+                    f.write(new_content)
+
             if show_msg: messagebox.showinfo("Erfolg", "Alle Rezepte erfolgreich in index.html gespeichert!")
             return True
         except Exception as e:
-            if show_msg: messagebox.showerror("Fehler", f"Fehler beim Speichern in index.html:\n{e}")
+            messagebox.showerror("Fehler", f"Fehler beim Speichern in index.html:\n{e}")
             return False
 
     def setup_ui(self):
@@ -254,13 +342,13 @@ class RecipeManagerApp(tk.Tk):
         
         tk.Label(form_frame, text="Hinweis: Doppelklick in Zelle zum Bearbeiten.\nRechtsklick um eine neue Zeile dazwischen einzufügen.\nEntf-Taste löscht Zeile.", fg="gray", font=("Arial", 9), justify="left").grid(row=10, column=1, sticky="w", pady=(0, 10))
         
-        tk.Label(form_frame, text="Anleitung:\n(1. Schritt, - Sub-Punkt)").grid(row=10, column=0, sticky="ne", pady=10)
+        tk.Label(form_frame, text="Anleitung:\n(1. Schritt, - Sub-Punkt)").grid(row=11, column=0, sticky="ne", pady=10)
         self.text_inst = tk.Text(form_frame, width=50, height=10, font=("Arial", 10))
-        self.text_inst.grid(row=10, column=1, sticky="w", pady=10)
+        self.text_inst.grid(row=11, column=1, sticky="w", pady=10)
 
-        tk.Label(form_frame, text="Anmerkungen:").grid(row=11, column=0, sticky="ne", pady=10)
+        tk.Label(form_frame, text="Anmerkungen:").grid(row=12, column=0, sticky="ne", pady=10)
         self.text_notes = tk.Text(form_frame, width=50, height=4, font=("Arial", 10))
-        self.text_notes.grid(row=11, column=1, sticky="w", pady=10)
+        self.text_notes.grid(row=12, column=1, sticky="w", pady=10)
         
     def browse_image(self):
         from tkinter import filedialog
@@ -344,6 +432,7 @@ class RecipeManagerApp(tk.Tk):
         self.text_notes.insert(tk.END, recipe.get("notes", ""))
 
     def save_current(self, show_msg=True):
+        self.tree_ing.commit_edit()
         name = self.entry_name.get().strip()
         if not name:
             if show_msg: messagebox.showwarning("Achtung", "Ein Rezept braucht mindestens einen Namen!")
@@ -415,12 +504,27 @@ class RecipeManagerApp(tk.Tk):
         self.refresh_listbox()
         return self.save_data(show_msg=show_msg)
 
+    def form_has_content(self):
+        entries = (self.entry_name, self.entry_cat, self.entry_port, self.entry_time,
+                   self.entry_energy, self.entry_source, self.entry_image)
+        if any(e.get().strip() for e in entries):
+            return True
+        if any(t.get("1.0", tk.END).strip() for t in (self.text_inst, self.text_notes)):
+            return True
+        return any(str(v).strip()
+                   for item in self.tree_ing.get_children()
+                   for v in self.tree_ing.item(item, "values"))
+
     def exit_and_save(self):
-        name = self.entry_name.get().strip()
-        if name:
-            self.save_current(show_msg=False)
-        else:
-            self.save_data(show_msg=False)
+        # Wird vom Button "Beenden" und vom X des Fensters aufgerufen
+        self.tree_ing.commit_edit()
+        if self.entry_name.get().strip():
+            if not self.save_current(show_msg=False):
+                if not messagebox.askyesno("Beenden", "Es konnte nicht gespeichert werden. Trotzdem beenden?"):
+                    return
+        elif self.form_has_content():
+            if not messagebox.askyesno("Beenden", "Das Rezept hat keinen Namen und kann nicht gespeichert werden.\nTrotzdem beenden und die Eingaben verwerfen?"):
+                return
         self.destroy()
         
     def delete_current(self):
@@ -463,6 +567,8 @@ class RecipeManagerApp(tk.Tk):
     th {{ background-color: #f9fafb; color: #4b5563; font-weight: 600; padding: 4px 5px; }}
     ol {{ padding-left: 20px; margin-top: 5px; font-size: 14px; }}
     li {{ margin-bottom: 6px; }}
+    ul {{ padding-left: 20px; margin-top: 4px; font-size: 14px; }}
+    ul li {{ margin-bottom: 3px; }}
     .notes {{ background: #fffbeb; padding: 10px 15px; border-left: 4px solid #fbbf24; margin-top: 5px; white-space: pre-wrap; font-size: 13px; }}
 </style>
 </head>
@@ -492,18 +598,8 @@ class RecipeManagerApp(tk.Tk):
     </table>
     
     <h2>Zubereitung</h2>
-    <ol>"""
-    
-        inst_data = recipe.get('instructions', [])
-        if isinstance(inst_data, str):
-            inst_data = inst_data.split('\n')
-            
-        for step in inst_data:
-            if step.strip():
-                html_content += f"<li>{step}</li>"
-                
-        html_content += """
-    </ol>"""
+    """
+        html_content += instructions_to_html(recipe.get('instructions', ''))
 
         if recipe.get('notes'):
             html_content += f"""
