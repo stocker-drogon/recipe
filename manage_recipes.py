@@ -1,11 +1,19 @@
 ﻿import tkinter as tk
 from tkinter import messagebox, ttk
+import base64
 import html
+import io
 import json
+import mimetypes
 import os
 import datetime
 import re
 import shutil
+
+try:
+    from PIL import Image, ImageOps  # Installation: py -m pip install Pillow
+except ImportError:
+    Image = None  # Ohne Pillow werden Bilder unverkleinert eingebettet
 
 # Die Daten werden ab sofort direkt in die HTML-Datei geschrieben.
 HTML_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "index.html")
@@ -13,6 +21,17 @@ HTML_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "index.html
 # Vor jeder Änderung wird die bisherige index.html hierhin kopiert.
 BACKUP_DIR = os.path.join(os.path.dirname(HTML_FILE), "backups")
 MAX_BACKUPS = 30
+
+# Neue Bilder werden vor dem Einbetten verkleinert.
+MAX_IMAGE_SIZE = 1200  # längste Seite in Pixeln
+JPEG_QUALITY = 80
+
+# Symbol für iPhone-Home-Bildschirm und Browser-Tab, wird beim Speichern eingebettet
+ICON_FILE = os.path.join(os.path.dirname(HTML_FILE), "mein_icon.png")
+ICON_SIZE = 180  # von iOS erwartete Größe in Pixeln
+
+# Platzhalter im Bild-Feld für ein bereits eingebettetes Bild
+EMBEDDED_IMAGE = "[Integriertes Bild]"
 
 # Der script-Block mit den Rezept-Daten (Gruppe 2 = JSON)
 DATA_PATTERN = re.compile(
@@ -42,6 +61,46 @@ def create_backup():
             os.remove(os.path.join(BACKUP_DIR, old))
         except OSError:
             pass  # Aufräumen darf das Speichern nicht verhindern
+
+def shrink_image(img, max_size):
+    """Verkleinert auf max_size Pixel (längste Seite) und ersetzt Transparenz durch Weiß."""
+    img = ImageOps.exif_transpose(img)  # Drehung von Handyfotos übernehmen
+    img.thumbnail((max_size, max_size), Image.Resampling.LANCZOS)
+    img = img.convert("RGBA")
+    flat = Image.new("RGB", img.size, "white")
+    flat.paste(img, mask=img.getchannel("A"))
+    return flat
+
+def embed_app_icon(content):
+    """Setzt mein_icon.png als App-Symbol (iPhone) und Browser-Symbol in den HTML-Text ein.
+    Ohne Pillow oder ohne die Datei bleiben die vorhandenen Symbole erhalten."""
+    if Image is None or not os.path.isfile(ICON_FILE):
+        return content
+    with Image.open(ICON_FILE) as img:
+        buffer = io.BytesIO()
+        shrink_image(img, ICON_SIZE).save(buffer, "PNG", optimize=True)  # iOS erwartet PNG
+    url = "data:image/png;base64," + base64.b64encode(buffer.getvalue()).decode("ascii")
+    for start in ('<link rel="apple-touch-icon"', '<link rel="icon" type="image/png"'):
+        content = re.sub(re.escape(start) + r'[^>]*>', f'{start} href="{url}" />', content, count=1)
+    return content
+
+def image_to_data_url(path):
+    """Liest ein Bild, verkleinert es (falls Pillow installiert ist) und gibt eine data:-URL zurück."""
+    with open(path, "rb") as f:
+        raw = f.read()
+    mime_type = mimetypes.guess_type(path)[0] or "image/jpeg"
+
+    if Image is not None:
+        with Image.open(io.BytesIO(raw)) as img:
+            too_large = max(img.size) > MAX_IMAGE_SIZE
+            buffer = io.BytesIO()
+            shrink_image(img, MAX_IMAGE_SIZE).save(buffer, "JPEG", quality=JPEG_QUALITY, optimize=True)
+        # Kleine Bilder nur ersetzen, wenn sie dadurch wirklich kleiner werden
+        if too_large or buffer.tell() < len(raw):
+            raw = buffer.getvalue()
+            mime_type = "image/jpeg"
+
+    return f"data:{mime_type};base64,{base64.b64encode(raw).decode('ascii')}"
 
 def instructions_to_html(data):
     """Zubereitung für den Druck, gleiche Regeln wie parseInstructions() in index.html:
@@ -190,6 +249,8 @@ class RecipeManagerApp(tk.Tk):
         self.recipes = []
         self.current_id = None
         self.load_ok = False  # Speichern ist nur nach erfolgreichem Laden erlaubt
+        self.saved_state = None  # Formularinhalt beim letzten Laden/Speichern
+        self.icon_warning_shown = False
 
         self.protocol("WM_DELETE_WINDOW", self.exit_and_save)
 
@@ -240,15 +301,25 @@ class RecipeManagerApp(tk.Tk):
             except (ValueError, AttributeError):
                 pass  # Daten in der Datei sind beschädigt -> neu schreiben
 
+            new_content = content
             if old_recipes != self.recipes:
-                create_backup()
-
                 self.data["recipes"] = self.recipes
                 self.data["last_updated"] = datetime.datetime.now().isoformat()
                 json_str = json.dumps(self.data, ensure_ascii=False)
 
                 # Ersetze den alten JSON-String durch den neuen
                 new_content = content[:match.start(2)] + json_str + content[match.end(2):]
+
+            try:
+                new_content = embed_app_icon(new_content)
+            except Exception as e:
+                # Ein defektes Symbol darf das Speichern der Rezepte nicht verhindern
+                if not self.icon_warning_shown:
+                    self.icon_warning_shown = True
+                    messagebox.showwarning("Hinweis", f"mein_icon.png konnte nicht verwendet werden, das bisherige Symbol bleibt:\n{e}")
+
+            if new_content != content:
+                create_backup()
                 with open(HTML_FILE, "w", encoding="utf-8") as f:
                     f.write(new_content)
 
@@ -265,7 +336,7 @@ class RecipeManagerApp(tk.Tk):
         
         tk.Label(list_frame, text="Vorhandene Rezepte", font=("Arial", 12, "bold"), bg="#f0f0f0").pack(pady=5)
         
-        self.listbox = tk.Listbox(list_frame, font=("Arial", 11), width=30)
+        self.listbox = tk.Listbox(list_frame, font=("Arial", 11), width=30, exportselection=False)
         self.listbox.pack(side="left", fill="both", expand=True)
         self.listbox.bind("<<ListboxSelect>>", self.on_select)
         
@@ -282,7 +353,7 @@ class RecipeManagerApp(tk.Tk):
         btn_frame.grid(row=0, column=0, columnspan=2, pady=(0, 10), sticky="w")
         
         tk.Button(btn_frame, text="💾 Speichern", command=self.save_current, bg="#bfdbfe", font=("Arial", 10, "bold")).pack(side="left", padx=5)
-        tk.Button(btn_frame, text="+ Neues Rezept", command=self.clear_form, bg="#dcfce7", font=("Arial", 10, "bold")).pack(side="left", padx=5)
+        tk.Button(btn_frame, text="+ Neues Rezept", command=self.new_recipe, bg="#dcfce7", font=("Arial", 10, "bold")).pack(side="left", padx=5)
         tk.Button(btn_frame, text="📄 Als PDF drucken", command=self.export_pdf, bg="#e2e8f0", font=("Arial", 10, "bold")).pack(side="left", padx=5)
         tk.Button(btn_frame, text="🗑 Löschen", command=self.delete_current, bg="#fee2e2", font=("Arial", 10, "bold")).pack(side="left", padx=5)
         tk.Button(btn_frame, text="🚪 Beenden", command=self.exit_and_save, bg="#fef08a", font=("Arial", 10, "bold")).pack(side="left", padx=5)
@@ -295,8 +366,14 @@ class RecipeManagerApp(tk.Tk):
         self.entry_name.grid(row=2, column=1, sticky="w", pady=5)
         
         tk.Label(form_frame, text="Kategorien:\n(Komma-getrennt)").grid(row=3, column=0, sticky="e", pady=5)
-        self.entry_cat = tk.Entry(form_frame, width=40, font=("Arial", 11))
-        self.entry_cat.grid(row=3, column=1, sticky="w", pady=5)
+        cat_frame = tk.Frame(form_frame)
+        cat_frame.grid(row=3, column=1, sticky="w", pady=5)
+        self.entry_cat = tk.Entry(cat_frame, width=40, font=("Arial", 11))
+        self.entry_cat.pack(side="left")
+        cat_button = tk.Menubutton(cat_frame, text="Auswählen ▾", relief="raised")
+        cat_button.pack(side="left", padx=5)
+        self.cat_menu = tk.Menu(cat_button, tearoff=0, postcommand=self.fill_category_menu)
+        cat_button.config(menu=self.cat_menu)
         
         tk.Label(form_frame, text="Portionen:").grid(row=4, column=0, sticky="e", pady=5)
         self.entry_port = tk.Entry(form_frame, width=40, font=("Arial", 11))
@@ -357,13 +434,78 @@ class RecipeManagerApp(tk.Tk):
             self.entry_image.delete(0, tk.END)
             self.entry_image.insert(0, filepath)
 
+    def entered_categories(self):
+        return [c.strip() for c in self.entry_cat.get().split(",") if c.strip()]
 
+    def known_categories(self):
+        """Alle Kategorien alphabetisch; bei "Schnell"/"schnell" zählt die häufigere Schreibweise."""
+        spellings = {}
+        for r in self.recipes:
+            for c in r.get("categories", []):
+                counts = spellings.setdefault(c.lower(), {})
+                counts[c] = counts.get(c, 0) + 1
+        return [max(counts, key=counts.get) for _, counts in sorted(spellings.items())]
+
+    def fill_category_menu(self):
+        self.cat_menu.delete(0, tk.END)
+        entered = {c.lower() for c in self.entered_categories()}
+        self.cat_vars = []  # Referenzen behalten, sonst verschwinden die Häkchen
+        for cat in self.known_categories():
+            var = tk.BooleanVar(self, value=cat.lower() in entered)
+            self.cat_vars.append(var)
+            self.cat_menu.add_checkbutton(label=cat, variable=var, command=lambda c=cat: self.toggle_category(c))
+
+    def toggle_category(self, cat):
+        cats = self.entered_categories()
+        remaining = [c for c in cats if c.lower() != cat.lower()]
+        if len(remaining) == len(cats):
+            remaining.append(cat)
+        self.entry_cat.delete(0, tk.END)
+        self.entry_cat.insert(0, ", ".join(remaining))
 
     def refresh_listbox(self):
         self.recipes.sort(key=lambda r: r['name'].lower())
         self.listbox.delete(0, tk.END)
         for r in self.recipes:
             self.listbox.insert(tk.END, r["name"])
+        self.mark_current_in_list()
+
+    def mark_current_in_list(self):
+        self.listbox.selection_clear(0, tk.END)
+        for i, r in enumerate(self.recipes):
+            if r["id"] == self.current_id:
+                self.listbox.selection_set(i)
+                self.listbox.see(i)
+                break
+
+    def form_state(self):
+        """Aktueller Formularinhalt, zum Erkennen ungespeicherter Änderungen."""
+        self.tree_ing.commit_edit()
+        entries = (self.entry_name, self.entry_cat, self.entry_port, self.entry_time,
+                   self.entry_energy, self.entry_source, self.entry_image)
+        rows = [tuple(str(v) for v in self.tree_ing.item(item, "values"))
+                for item in self.tree_ing.get_children()]
+        return (
+            [e.get() for e in entries],
+            [row for row in rows if any(v.strip() for v in row)],
+            [t.get("1.0", "end-1c") for t in (self.text_inst, self.text_notes)],
+        )
+
+    def has_unsaved_changes(self):
+        return self.form_state() != self.saved_state
+
+    def save_before_leave(self):
+        """Speichert offene Änderungen automatisch. False = beim aktuellen Rezept bleiben."""
+        if not self.has_unsaved_changes():
+            return True
+        if not self.entry_name.get().strip():
+            # Ohne Namen ist kein Speichern möglich, daher hier als einziger Fall nachfragen
+            return messagebox.askyesno("Kein Name", "Das Rezept hat keinen Namen und kann nicht gespeichert werden.\nEingaben verwerfen?")
+        return self.save_current(show_msg=False)
+
+    def new_recipe(self):
+        if self.save_before_leave():
+            self.clear_form()
 
     def clear_form(self):
         self.current_id = None
@@ -380,14 +522,20 @@ class RecipeManagerApp(tk.Tk):
         self.tree_ing.insert("", tk.END, values=("", ""))
         self.text_inst.delete("1.0", tk.END)
         self.text_notes.delete("1.0", tk.END)
+        self.saved_state = self.form_state()
 
     def on_select(self, event):
         sel = self.listbox.curselection()
         if not sel: return
-        idx = sel[0]
-        recipe = self.recipes[idx]
+        # Das Rezept merken, nicht die Position: Speichern kann die Liste umsortieren
+        recipe = self.recipes[sel[0]]
+        if recipe["id"] == self.current_id: return
+        if not self.save_before_leave():
+            self.mark_current_in_list()
+            return
         self.current_id = recipe["id"]
-        
+        self.mark_current_in_list()
+
         self.entry_name.delete(0, tk.END)
         self.entry_name.insert(0, recipe.get("name", ""))
         
@@ -409,7 +557,7 @@ class RecipeManagerApp(tk.Tk):
         self.entry_image.delete(0, tk.END)
         img_val = recipe.get("image", "")
         if img_val.startswith("data:image"):
-            self.entry_image.insert(0, "[Integriertes Bild]")
+            self.entry_image.insert(0, EMBEDDED_IMAGE)
         else:
             self.entry_image.insert(0, img_val)
         
@@ -430,12 +578,13 @@ class RecipeManagerApp(tk.Tk):
 
         self.text_notes.delete("1.0", tk.END)
         self.text_notes.insert(tk.END, recipe.get("notes", ""))
+        self.saved_state = self.form_state()
 
     def save_current(self, show_msg=True):
         self.tree_ing.commit_edit()
         name = self.entry_name.get().strip()
         if not name:
-            if show_msg: messagebox.showwarning("Achtung", "Ein Rezept braucht mindestens einen Namen!")
+            messagebox.showwarning("Achtung", "Ein Rezept braucht mindestens einen Namen!")
             return False
             
         # Parse ingredients
@@ -448,26 +597,21 @@ class RecipeManagerApp(tk.Tk):
                 ingredients.append({"amount": amt, "name": nme})
                 
         # Parse categories
-        cats = [c.strip() for c in self.entry_cat.get().split(",") if c.strip()]
-        
+        cats = self.entered_categories()
+
         # Anleitung als String speichern (Einrückung für Sub-Punkte bleibt erhalten)
         inst_text = self.text_inst.get("1.0", tk.END).strip()
 
         image_val = self.entry_image.get().strip()
         if os.path.isfile(image_val):
             try:
-                import base64
-                import mimetypes
-                with open(image_val, "rb") as img_file:
-                    encoded_string = base64.b64encode(img_file.read()).decode("utf-8")
-                    mime_type, _ = mimetypes.guess_type(image_val)
-                    if not mime_type:
-                        mime_type = "image/jpeg"
-                    image_val = f"data:{mime_type};base64,{encoded_string}"
+                image_val = image_to_data_url(image_val)
             except Exception as e:
                 messagebox.showerror("Fehler", f"Fehler beim Laden des Bildes:\n{e}")
-                return
-        elif image_val == "[Integriertes Bild]":
+                return False
+            if Image is None:
+                messagebox.showwarning("Hinweis", "Das Bild wird unverkleinert eingebettet, weil Pillow fehlt.\nInstallation: py -m pip install Pillow")
+        elif image_val == EMBEDDED_IMAGE:
             if self.current_id is not None:
                 for r in self.recipes:
                     if r["id"] == self.current_id:
@@ -502,28 +646,28 @@ class RecipeManagerApp(tk.Tk):
                     break
         
         self.refresh_listbox()
-        return self.save_data(show_msg=show_msg)
-
-    def form_has_content(self):
-        entries = (self.entry_name, self.entry_cat, self.entry_port, self.entry_time,
-                   self.entry_energy, self.entry_source, self.entry_image)
-        if any(e.get().strip() for e in entries):
-            return True
-        if any(t.get("1.0", tk.END).strip() for t in (self.text_inst, self.text_notes)):
-            return True
-        return any(str(v).strip()
-                   for item in self.tree_ing.get_children()
-                   for v in self.tree_ing.item(item, "values"))
+        # Ein neu gewähltes Bild ist jetzt eingebettet, die Datei wird nicht mehr gebraucht
+        if image_val.startswith("data:image"):
+            self.entry_image.delete(0, tk.END)
+            self.entry_image.insert(0, EMBEDDED_IMAGE)
+        if not self.save_data(show_msg=show_msg):
+            self.saved_state = None  # gilt weiter als ungespeichert
+            return False
+        self.saved_state = self.form_state()
+        return True
 
     def exit_and_save(self):
         # Wird vom Button "Beenden" und vom X des Fensters aufgerufen
-        self.tree_ing.commit_edit()
-        if self.entry_name.get().strip():
-            if not self.save_current(show_msg=False):
-                if not messagebox.askyesno("Beenden", "Es konnte nicht gespeichert werden. Trotzdem beenden?"):
-                    return
-        elif self.form_has_content():
+        if self.has_unsaved_changes() and not self.entry_name.get().strip():
             if not messagebox.askyesno("Beenden", "Das Rezept hat keinen Namen und kann nicht gespeichert werden.\nTrotzdem beenden und die Eingaben verwerfen?"):
+                return
+        else:
+            if self.has_unsaved_changes():
+                saved = self.save_current(show_msg=False)
+            else:
+                # Schreibt nur, falls ein früheres Speichern (z.B. nach dem Löschen) fehlschlug
+                saved = not self.load_ok or self.save_data(show_msg=False)
+            if not saved and not messagebox.askyesno("Beenden", "Es konnte nicht gespeichert werden. Trotzdem beenden?"):
                 return
         self.destroy()
         
